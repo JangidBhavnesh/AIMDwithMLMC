@@ -1,0 +1,3 @@
+There are two python file.
+1. n2.py: generating the Fock matrix and saving it to npy
+2. n2withOrb.py: using the Fock matrix to get the mo_coeff which are used to do CASCI. (Plotting also done here)
