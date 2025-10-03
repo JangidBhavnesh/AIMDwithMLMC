@@ -48,7 +48,7 @@ def get_fockcas(mcscanner):
     fock += mcscanner.get_veff(mcscanner.mol, dm1)
     return fock
     
-reacoord = np.arange(0.9, 5.01, 0.05)
+reacoord = np.arange(0.9, 8.01, 0.005)
 ehf = {}
 emc = {}
 Fockdata = {}
@@ -65,3 +65,16 @@ with open(f'N2Fock.{basis}.npy', 'wb') as fout:
 
 with open(f'N2E.{basis}.npy', 'wb') as fout:
     np.save(fout, (ehf, emc))
+
+
+# Save geometries
+def get_geom(b):
+   return [['N',(  0.000000,  0.000000, -b/2)],['N',(  0.000000,  0.000000,  b/2)]]
+
+Geom = {}
+for b in reacoord:
+    Geom[round(b, 3)] = get_geom(b)
+
+# Save geometries
+with open(f'N2geometry.npy', 'wb') as fout:
+    np.save(fout, Geom)
