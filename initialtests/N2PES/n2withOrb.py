@@ -1,19 +1,23 @@
 import numpy as np
-from scipy import linalg
+import scipy
 from pyscf import gto, scf, mcscf, lib
 from pyscf.mcscf import avas
 from pyscf.csf_fci import csf_solver
+from functools import reduce
 
 '''
 Objective: Scan N2 scan based on the orbitals obtained from the saved Fock matrices.
 '''
 
-
-def gen_eig_solver(fock, ovlp):
-    e, c = linalg.eigh(fock, ovlp)
-    idx = e.argsort()
-    c = c[:,idx]
-    return e[idx], c
+def _orthonormalize(dm, ovlp):
+    '''
+    Orthonormalize the density matrix to get natural orbitals and occupation numbers.
+    '''
+    dm = reduce(np.dot, (ovlp, dm, ovlp))
+    w, v = scipy.linalg.eigh(dm, b=ovlp)
+    noons = np.flip(w)
+    natorbs = np.flip(v, axis=1)
+    return noons, natorbs
 
 def get_mole(b, basis='cc-pvdz'):
     mol = gto.Mole()
@@ -42,16 +46,19 @@ def get_mo_coeff(b, mol, basis='cc-pvdz'):
     '''
     Get the molecular orbitals from the saved Fock matrices.
     '''
-    with open(f'N2Fock.{basis}.npy', 'rb') as fin:
-        Fockdata = np.load(fin, allow_pickle=True).item()
+    with open(f'N2DM1.{basis}.npy', 'rb') as fin:
+        DMdata = np.load(fin, allow_pickle=True).item()
     try:
-        fock = Fockdata[round(b, 3)]
+        dm = DMdata[round(b, 3)]
     except KeyError:
-        raise ValueError(f'Fock matrix for bond length {round(b, 3)} not found.')
+        raise ValueError(f'Density matrix for bond length {round(b, 3)} not found.')
     
     ovlp = mol.intor_symmetric('int1e_ovlp')
-    c = gen_eig_solver(fock, ovlp)[1]
-    return c
+    noons, natorbs = _orthonormalize(dm, ovlp)
+
+    # Sanity check
+    assert np.allclose(noons.sum(), mol.nelectron), "Number of electrons do not match!"
+    return natorbs
 
 mo_coeff = get_mo_coeff(dis, mol, basis=basis)
 
@@ -62,7 +69,7 @@ mc.kernel(mo_coeff)[0]
 
 mcscanner = mc.as_scanner()
     
-reacoord = np.arange(0.9, 5.01, 0.05)
+reacoord = np.arange(0.9, 5.01, 0.1)
 ecasci = {}
 for b in reacoord:
     mol = get_mole(b, basis=basis)
@@ -80,15 +87,13 @@ with open(f'N2EPred.{basis}.npy', 'rb') as fin:
     ecasci = list(ecasci.values())
 
 with open(f'N2E.{basis}.npy', 'rb') as fin:
-    ehf, emc = np.load(fin, allow_pickle=True)
-    reacoord = list(ehf.keys())
-    ehf = list(ehf.values())
-    emc = list(emc.values())
+    _ehf, _emc = np.load(fin, allow_pickle=True)
+    ehf = [_ehf[round(b, 3)] for b in reacoordcheck]
+    emc = [_emc[round(b, 3)] for b in reacoordcheck]
 
-assert np.allclose(reacoordcheck, reacoord), "You don't have the same reaction coordinate data"
 
 # Plotting the results
-x = reacoord
+x = reacoordcheck
 emc = np.array(emc) - min(emc)
 ehf = np.array(ehf) - min(ehf)
 ecasci = np.array(ecasci) - min(ecasci)
