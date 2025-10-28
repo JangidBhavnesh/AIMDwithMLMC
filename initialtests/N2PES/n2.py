@@ -45,7 +45,7 @@ mc.kernel(mo_coeff)[0]
 
 mcscanner = mc.as_scanner()
 
-reacoord = np.arange(0.9, 8.01, 0.5)
+reacoord = np.arange(0.9, 8.01, 0.005)
 ehf = {}
 emc = {}
 

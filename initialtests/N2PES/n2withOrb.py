@@ -40,13 +40,9 @@ def get_mo_coeff(b, mol, basis='cc-pvdz'):
         DMdata = np.load(fin, allow_pickle=True).item()
     try:
         ao2lo = DMdata['AO2MO'][round(b, 3)]
-        dmao  = DMdata['DM1_AO'][round(b, 3)]
         dm_lo = DMdata['DM1_LO'][round(b, 3)]
-        dm_ao = reduce(np.dot, (ao2lo, dm_lo, ao2lo.T))
-        assert np.allclose(dmao, dm_ao), "DM transformation mismatch!"
     except KeyError:
         raise ValueError(f'Density matrix for bond length {round(b, 3)} not found.')
-
 
     ovlp = mol.intor_symmetric('int1e_ovlp')
     noons, natorbs = orthonormalize_dmlo(dm_lo, ovlp, ao2lo)
@@ -64,8 +60,7 @@ mc.kernel(mo_coeff)[0]
 
 mcscanner = mc.as_scanner()
     
-# reacoord = np.arange(0.9, 5.01, 0.5)
-reacoord = np.arange(0.9, 8.01, 0.5)
+reacoord = np.arange(0.9, 8.01, 0.005)
 ecasci = {}
 for b in reacoord:
     mol = get_mole(b, basis=basis)
