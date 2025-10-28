@@ -3,49 +3,11 @@ from pyscf import gto, scf, mcscf, lib
 from pyscf.mcscf import avas
 from pyscf.csf_fci import csf_solver
 from functools import reduce
+from AIMDwithMLMC.src.dm_util import get_dm_lo, orthonormalize_dmlo
 
 '''
 Objective: Scan LiF molecule potential energy curve and save DM matrices.
 '''
-
-mcscanner = mcscf.CASCI
-def _basis_transform(mo_coeff, c):
-    return reduce(np.dot, (mo_coeff.T, c, mo_coeff))
-
-def get_dm1(mcscanner, ci, fcisolver, mol):
-    '''
-    Get the 1-RDM
-    '''
-    mo_coeff = mcscanner.mo_coeff
-    ncore = mcscanner.ncore
-    ncas = mcscanner.ncas
-    nocc = ncore + ncas
-    ovlp = mcscanner._scf.get_ovlp()
-
-    casdm1 = fcisolver.make_rdm1(ci, mcscanner.ncas, mcscanner.nelecas)
-    casdm1 = _basis_transform(mo_coeff[:, ncore:nocc].T, casdm1)
-
-    coredm = np.diag([2. for _ in range(ncore)])
-    coredm = _basis_transform(mo_coeff[:, :ncore].T, coredm)
-    dm1 = coredm + casdm1
-
-    # Sanity check
-    nelec = np.einsum('ij,ji->', dm1, ovlp)
-    assert abs(nelec - mol.nelectron) < 1e-6, "DM1 construction is incorrect!"
-
-    return dm1
-
-def get_multistate_dm(mcscanner, states=1):
-    '''
-    Get the 1-RDM for multiple states
-    '''
-    if states == 1:
-        return get_dm1(mcscanner)
-    else:
-        dm1 = {i: get_dm1(mcscanner, ci=mcscanner.ci[i], fcisolver=mcscanner.fcisolver.fcisolvers[0], mol=mcscanner._scf.mol) 
-               for i in range(states)}
-        dm1['avg'] = sum(dm1[i] for i in range(states)) / states
-        return dm1
 
 def get_mole(b, basis='cc-pvdz'):
     mol = gto.Mole()
@@ -88,20 +50,29 @@ mc.max_cycle_macro = 100
 mc.kernel(mo_coeff)[0]
 
 mcscanner = mc.as_scanner()
-
 reacoord = np.arange(0.9, 8.01, 0.005)
 emc = {}
-DMdata = {}
 
+AO2MOdata = {}
+DMdata_ao = {}
+DMdata_lo = {}
 for b in reacoord:
     mcscanner(get_mole(b))
     emc[round(b, 3)] = mcscanner.e_states
-    dm1 = get_multistate_dm(mcscanner, states=2)
-    DMdata[round(b, 3)] = dm1
+    ao2lo, dm_lo, dm_ao = get_dm_lo(mcscanner, states=2)
+    AO2MOdata[round(b, 3)] = ao2lo
+    DMdata_lo[round(b, 3)] = dm_lo
+    DMdata_ao[round(b, 3)] = dm_ao
+
+Finaldata = {
+    'AO2MO': AO2MOdata,
+    'DM1_AO': DMdata_ao,
+    'DM1_LO': DMdata_lo,
+}
 
 # Save DM1 matrices
 with open(f'LiFDM1.{basis}.npy', 'wb') as fout:
-    np.save(fout, DMdata)
+    np.save(fout, Finaldata)
 
 with open(f'LiFE.{basis}.npy', 'wb') as fout:
     np.save(fout, (emc))
