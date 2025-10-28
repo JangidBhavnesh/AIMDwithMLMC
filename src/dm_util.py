@@ -44,7 +44,8 @@ def get_dm(mcscanner, states=1):
     if states == 1:
         return construct_dm(mcscanner)
     else:
-        dm1 = {i: construct_dm(mcscanner, fcisolver=mcscanner.fcisolver[i]) for i in range(states)}
+        dm1 = {i: construct_dm(mcscanner, fcisolver=mcscanner.fcisolver) for i in range(states)}
+        dm1['avg'] = sum(dm1[i] for i in range(states)) / states
         return dm1
 
 def get_dm_lo(mcscanner, lo_method='meta-lowdin', states=1):
@@ -57,12 +58,13 @@ def get_dm_lo(mcscanner, lo_method='meta-lowdin', states=1):
         ao2lo, dm_lo = loc(mcscanner._scf, dm_ao)
         return ao2lo, dm_lo, dm_ao
     else:
-        dm_ao = {i: construct_dm(mcscanner, fcisolver=mcscanner.fcisolver[i]) for i in range(states)}
+        dm_ao = {i: construct_dm(mcscanner, fcisolver=mcscanner.fcisolver) for i in range(states)}
         dm_lo = {}
         for state in range(states):
             loc = Localization(mcscanner._scf, dm_ao[state], lo_method=lo_method)
             ao2lo, dm_lo_state = loc(mcscanner._scf, dm_ao[state])
             dm_lo[state] = dm_lo_state
+        dm_lo['avg'] = sum(dm_lo[i] for i in range(states)) / states
         return ao2lo, dm_lo, dm_ao
 
 def orthonormalize(dm, ovlp):
