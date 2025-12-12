@@ -18,6 +18,21 @@ def get_basis_transform(operator, basis):
     operator = reduce(np.dot, (basis.conj().T, operator, basis))
     return operator
 
+def get_localized_orbitals(mf, lo_method='meta-lowdin'):
+    '''
+    Perform the localization/orthogonalization of the orbitals.
+    Args:
+        mf : SCF object
+            SCF object for the molecule
+        lo_method : str
+            Localization method
+    Returns:
+        ao2lo : np.array of shape N*N (ao*lo)
+    '''
+    ovlp = mf.get_ovlp()
+    ao2lo = lo.orth_ao(mf, method=lo_method, s=ovlp)
+    return ao2lo
+
 class Localization:
     '''
     To obtain the Localized orbitals and transform the 
@@ -33,10 +48,8 @@ class Localization:
         Perform the localization/orthogonalization of the orbitals.
         '''
         mf = self.mf
-        lo_method = self.lo_method
-        ovlp = mf.get_ovlp()
-        ao2lo = lo.orth_ao(mf, method=lo_method, s=ovlp)
-        return ao2lo
+        lo_method = self.lo_method 
+        return get_localized_orbitals(mf, lo_method)
 
     def localized_rdm1(self, ao2lo):
         '''
