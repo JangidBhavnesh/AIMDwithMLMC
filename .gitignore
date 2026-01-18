@@ -10,3 +10,11 @@
 # Ignore the build directory
 build/
 __pycache__/
+# ML artifacts
+**/lightning_logs/
+**/*.ckpt
+**/events.out.tfevents.*
+**/*.npy
+**/*.npz
+**/*.lock
+
