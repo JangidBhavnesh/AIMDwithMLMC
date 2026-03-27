@@ -1,11 +1,9 @@
-
 import numpy as np
 from functools import reduce
 
 from pyscf import gto, scf, lib
 from pyscf import ao2mo
 from pyscf.grad.mp2 import _shell_prange
-
 
 logger = lib.logger
 
@@ -23,6 +21,7 @@ logger = lib.logger
 
 # Level-1a and Level-1b
 # Taken from PySCF and modified whereever required.
+
 def grad_elect_term(mc_grad, mo_coeff=None, ci=None, atmlst=None, verbose=None, level=1):
     '''
     Basically, use the mc object generate the RDM1- and RDM-2. Contract that with
@@ -80,6 +79,7 @@ def grad_elect_term(mc_grad, mo_coeff=None, ci=None, atmlst=None, verbose=None, 
     vj, vk = mc._scf.get_jk(mol, (dm_core, dm_cas))
 
     hcore = mc.get_hcore()
+
     if level == 2:
         vhf_c = vj[0] - 0.5 * vk[0]
         vhf_a = vj[1] - 0.5 * vk[1]
@@ -148,3 +148,14 @@ def grad_elect_term(mc_grad, mo_coeff=None, ci=None, atmlst=None, verbose=None, 
 
     log.timer('CAS-ML nuclear gradients', *time0)
     return de
+
+
+from pyscf.grad import casscf
+
+class CASMLGrad(casscf.Gradients):
+   '''
+   Gradients for the CAS-ML Method.
+   Based on various levels of gradient approximations one can use
+   this class to compute the gradients.
+   '''
+   grad_elec = grad_elect_term
