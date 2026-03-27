@@ -22,7 +22,7 @@ logger = lib.logger
 # Level-1a and Level-1b
 # Taken from PySCF and modified whereever required.
 
-def grad_elect_term(mc_grad, mo_coeff=None, ci=None, atmlst=None, verbose=None, level=1):
+def grad_elect_term(mc_grad, mo_coeff=None, ci=None, atmlst=None, verbose=None, level=2):
     '''
     Basically, use the mc object generate the RDM1- and RDM-2. Contract that with
     relevant integrals.
@@ -99,7 +99,6 @@ def grad_elect_term(mc_grad, mo_coeff=None, ci=None, atmlst=None, verbose=None, 
     
     hcore_deriv = mc_grad.hcore_generator(mol) # (3, nao, nao)
     if level==2: s1 = mc_grad.get_ovlp(mol) # (3, nao, nao)
-
     diag_idx = np.arange(nao)
     diag_idx = diag_idx * (diag_idx+1) // 2 + diag_idx
     casdm2_cc = casdm2 + casdm2.transpose(0,1,3,2)
@@ -127,12 +126,11 @@ def grad_elect_term(mc_grad, mo_coeff=None, ci=None, atmlst=None, verbose=None, 
     for k, ia in enumerate(atmlst):
         shl0, shl1, p0, p1 = aoslices[ia]
         h1ao = hcore_deriv(ia)
-        de[k] += np.array([np.einsum('ij,ij->', h1ao[k], dm1) 
-                           for k in range(3)])
+        de[k] += np.array([np.einsum('ij,ij->', h1ao[tau], dm1) 
+                           for tau in range(3)])
         if level==2:
             # Pulay's term
-            de[k] -= np.array([np.einsum('ij,ij->', s1[k, :, p0:p1], dme0) 
-                            for k in range(3)])
+            de[k] -= np.einsum('xij,ij->x', s1[:,p0:p1], dme0[p0:p1]) * 2.0
 
         q1 = 0
         for b0, b1, nf in _shell_prange(mol, 0, mol.nbas, blksize):
@@ -214,3 +212,25 @@ if __name__ == "__main__":
     
     print("Gradient:\n", grad)
     print("Gradient:\n", grad2)
+
+    '''
+    Energy comparison:
+CASSCF: -109.07506373240473
+CAS-ML: -109.07506373240476
+--------------- CASSCF gradients ---------------
+         x                y                z
+0 N    -0.0000000000    -0.0000000000    -0.1747944950
+1 N     0.0000000000     0.0000000000     0.1747944950
+----------------------------------------------
+--------------- CASCI gradients ---------------
+         x                y                z
+0 N    -0.0000000000     0.0000000000    -0.1747944950
+1 N     0.0000000000    -0.0000000000     0.1747944950
+----------------------------------------------
+Gradient:
+ [[-0.    -0.    -0.175]
+ [ 0.     0.     0.175]]
+Gradient:
+ [[-0.     0.    -0.175]
+ [ 0.    -0.     0.175]]
+    '''
