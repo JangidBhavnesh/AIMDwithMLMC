@@ -39,7 +39,7 @@ def grad_elect_term(mc_grad, mo_coeff=None, ci=None, atmlst=None, verbose=None, 
 
     '''
     mc = mc_grad.base
-    assert mc.nroots == 1, \
+    assert mc.fcisolver.nroots == 1, \
         "Not implemented for the SA-CAS-ML"
 
     if mo_coeff is None: 
@@ -159,3 +159,58 @@ class CASMLGrad(casscf.Gradients):
    this class to compute the gradients.
    '''
    grad_elec = grad_elect_term
+
+
+
+if __name__ == "__main__":
+    from pyscf import gto, scf, mcscf
+    from pyscf.mcscf import avas
+    from pyscf.csf_fci import csf_solver
+    from AIMDwithMLMC.src.loc_util import get_localized_orbitals
+    from AIMDwithMLMC.src.dm_util import get_dm_lo, orthonormalize_dmlo
+
+    get_dm_lo
+    mol = gto.M(
+        atom = '''
+        N 0 0 0; 
+        N 0 0 1.2''',
+        basis = 'ccpvdz',
+        spin = 0)
+
+    mf = scf.RHF(mol).run()
+
+    mo_coeff = avas.kernel(mf, ['N 2s', 'N 2p'], minao=mol.basis)[2]
+    mc = mcscf.CASSCF(mf, 6, (3,3))
+    mc.fcisolver = csf_solver(mol, smult=1)
+    mc.kernel(mo_coeff)
+
+
+    # Construct the 1-RDM
+    ao2lo, dm_lo, dm_ao = get_dm_lo(mc)
+
+    def get_mo_coeff(mol, ao2lo, dm_lo):
+        '''
+        Get the molecular orbitals from the saved Fock matrices.
+        '''
+        ovlp = mol.intor_symmetric('int1e_ovlp')
+        noons, natorbs = orthonormalize_dmlo(dm_lo, ovlp, ao2lo)
+        assert np.allclose(noons.sum(), mol.nelectron), "Number of electrons do not match!"
+        return natorbs
+
+    mc2 = mcscf.CASCI(mf, 6, (3,3))
+    mc2.fcisolver = csf_solver(mol, smult=1)
+    mo_coeff = get_mo_coeff(mol, ao2lo, dm_lo)
+    mc2.kernel(mo_coeff)[0]
+
+    print("Energy comparison:")
+    print(f"CASSCF: {mc.e_tot}")
+    print(f"CAS-ML: {mc2.e_tot}")
+
+    mc_grad = mc.nuc_grad_method()
+    grad = mc_grad.kernel()
+    
+    mc2_grad = CASMLGrad(mc2)
+    grad2 = mc2_grad.kernel(mo_coeff=mo_coeff)
+    
+    print("Gradient:\n", grad)
+    print("Gradient:\n", grad2)
