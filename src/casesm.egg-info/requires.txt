@@ -1,0 +1,12 @@
+numpy
+scipy
+scikit-learn
+ase
+
+[gnn]
+torch
+torch_geometric
+schnetpack
+
+[qchem]
+pyscf
