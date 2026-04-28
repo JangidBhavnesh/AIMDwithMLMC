@@ -18,3 +18,5 @@ __pycache__/
 **/*.npz
 **/*.lock
 
+# folder
+data/
