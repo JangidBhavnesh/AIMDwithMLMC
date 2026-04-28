@@ -1,9 +1,17 @@
 """
-Kernel Ridge Regression wrapper for predicting density matrices.
+Kernel Ridge Regression wrapper for predicting density matrices
+from QMLearn-style vext features.
 
-Follows the QMLearn model pattern: fit on feature vectors, predict
-the flattened DM, reshape and symmetrize on output.
+Important:
+    This model can predict either from precomputed X or directly from ASE Atoms.
+    The direct Atoms path mirrors QMLearn:
+
+        atoms -> refqmmol.duplicate(atoms) -> qmmol.vext -> KRR -> gamma
+
+This avoids comparing precomputed test vext/gamma against a separately aligned
+qmmol during energy evaluation.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -13,61 +21,85 @@ from sklearn.model_selection import GridSearchCV
 
 
 class DensityMatrixKRR:
-    """KRR model that predicts a symmetric (n_orb × n_orb) density matrix.
-
-    Internally stores a single KernelRidge that maps feature vectors
-    (n_features,) → flattened DM (n_orb²,).  On predict, the output
-    is reshaped and symmetrized.
-
-    Parameters
-    ----------
-    kernel : str
-        Kernel name passed to KernelRidge (default 'rbf').
-    alpha : float
-        Regularization strength.
-    gamma : float | None
-        RBF / Laplacian kernel width.  None = sklearn default (1/n_features).
-    scale_features : bool
-        If True, standard-scale the input features before fitting.
-    n_electrons : float | None
-        If given, the predicted DM is trace-normalized so that
-        Tr(DM) == n_electrons after prediction.
-    """
-
     def __init__(
         self,
         kernel: str = "rbf",
         alpha: float = 1e-3,
         gamma: float | None = None,
-        scale_features: bool = True,
+        scale_features: bool = False,
         n_electrons: float | None = None,
+        refqmmol=None,
     ):
         self.krr = KernelRidge(kernel=kernel, alpha=alpha, gamma=gamma)
         self.scaler = StandardScaler() if scale_features else None
         self.n_electrons = n_electrons
+        self.refqmmol = refqmmol
+        self.qmmol = None
         self._n_orb: int | None = None
 
-    # ------------------------------------------------------------------
-    # Fitting
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------
+    # Feature construction
+    # ------------------------------------------------------------
 
-    def fit(self, X: np.ndarray, dm_lo: np.ndarray) -> "DensityMatrixKRR":
-        """Fit the KRR model.
+    def set_refqmmol(self, refqmmol):
+        self.refqmmol = refqmmol
+        self._n_orb = refqmmol.engine.nao
+        return self
+
+    def atoms_to_vext(self, atoms) -> np.ndarray:
+        """
+        QMLearn-style feature construction.
 
         Parameters
         ----------
-        X : ndarray (n_samples, n_features)
-            Feature matrix (e.g. Coulomb matrix, vext).
-        dm_lo : ndarray (n_samples, n_orb, n_orb)
-            Target density matrices in the LO basis.
+        atoms : ase.Atoms
 
         Returns
         -------
-        self
+        X : ndarray, shape (1, n_features)
+            Flattened vext from aligned duplicated QMMol.
         """
-        n_samples, n_orb, _ = dm_lo.shape
+        if self.refqmmol is None:
+            raise ValueError("refqmmol is required for atoms_to_vext().")
+
+        self.qmmol = self.refqmmol.duplicate(atoms)
+        return self.qmmol.vext.ravel()[None, :]
+
+    def _prepare_X_fit(self, X):
+        X = np.asarray([x.ravel() for x in X]) if not isinstance(X, np.ndarray) else X
+        if X.ndim > 2:
+            X = X.reshape(len(X), -1)
+        return X
+
+    def _prepare_X_predict(self, X):
+        X = np.asarray(X)
+        if X.ndim == 1:
+            X = X[None, :]
+        elif X.ndim > 2:
+            X = X.reshape(len(X), -1)
+        return X
+
+    # ------------------------------------------------------------
+    # Fitting
+    # ------------------------------------------------------------
+
+    def fit(self, X, dm) -> "DensityMatrixKRR":
+        """
+        Fit from precomputed vext/gamma arrays.
+
+        X may be:
+            list of vext matrices, shape [(nao, nao), ...]
+            or ndarray, shape (n_samples, n_features)
+
+        dm may be:
+            list/array of gamma matrices, shape (n_samples, nao, nao)
+        """
+        X = self._prepare_X_fit(X)
+        dm = np.asarray(dm)
+
+        n_samples, n_orb, _ = dm.shape
         self._n_orb = n_orb
-        y = dm_lo.reshape(n_samples, -1)
+        y = dm.reshape(n_samples, -1)
 
         if self.scaler is not None:
             X = self.scaler.fit_transform(X)
@@ -75,99 +107,108 @@ class DensityMatrixKRR:
         self.krr.fit(X, y)
         return self
 
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------
     # Prediction
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        """Predict density matrices.
-
-        Parameters
-        ----------
-        X : ndarray (n_samples, n_features)
-
-        Returns
-        -------
-        ndarray (n_samples, n_orb, n_orb), symmetrized.
+    def predict_from_X(self, X) -> np.ndarray:
         """
+        Predict density matrices from precomputed features.
+        """
+        X = self._prepare_X_predict(X)
+
         if self.scaler is not None:
             X = self.scaler.transform(X)
 
         y_flat = self.krr.predict(X)
+
+        if self._n_orb is None:
+            raise ValueError("Model does not know n_orb. Fit first or set refqmmol.")
+
         n = len(X)
         dm_pred = y_flat.reshape(n, self._n_orb, self._n_orb)
 
-        # symmetrize
         dm_pred = 0.5 * (dm_pred + dm_pred.transpose(0, 2, 1))
 
-        # optional electron-count normalization
         if self.n_electrons is not None:
             traces = np.trace(dm_pred, axis1=1, axis2=2)[:, None, None]
             dm_pred = dm_pred * (self.n_electrons / traces)
 
         return dm_pred
 
-    # ------------------------------------------------------------------
+    def predict(self, X_or_atoms) -> np.ndarray:
+        """
+        Backward-compatible prediction.
+
+        If given ndarray/list features: predicts from X.
+        If given ASE Atoms: builds vext through refqmmol.duplicate(atoms).
+        """
+        if hasattr(X_or_atoms, "get_positions"):
+            X = self.atoms_to_vext(X_or_atoms)
+            return self.predict_from_X(X)[0]
+
+        return self.predict_from_X(X_or_atoms)
+
+    def predict_with_qmmol(self, atoms):
+        """
+        QMLearn-style prediction.
+
+        Returns
+        -------
+        gamma : ndarray, shape (nao, nao)
+        qmmol : aligned duplicated QMMol
+        """
+        gamma = self.predict(atoms)
+        return gamma, self.qmmol
+
+    # ------------------------------------------------------------
     # Evaluation helpers
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------
 
-    def mae_per_element(self, X: np.ndarray, dm_true: np.ndarray) -> np.ndarray:
-        """Return per-element MAE matrix (n_orb, n_orb)."""
-        dm_pred = self.predict(X)
-        return np.abs(dm_pred - dm_true).mean(axis=0)
-
-    def mae_frobenius(self, X: np.ndarray, dm_true: np.ndarray) -> float:
-        """Mean Frobenius distance between predicted and true DMs."""
-        dm_pred = self.predict(X)
+    def mae_frobenius(self, X, dm_true) -> float:
+        dm_pred = self.predict_from_X(X)
         diff = dm_pred - dm_true
         return float(np.sqrt((diff**2).sum(axis=(1, 2))).mean())
-
-    # ------------------------------------------------------------------
-    # Hyperparameter search
-    # ------------------------------------------------------------------
 
     @classmethod
     def cross_validate(
         cls,
-        X: np.ndarray,
-        dm_lo: np.ndarray,
+        X,
+        dm,
         param_grid: dict | None = None,
         cv: int = 5,
-        scale_features: bool = True,
+        scale_features: bool = False,
+        refqmmol=None,
     ) -> "DensityMatrixKRR":
-        """Grid-search over alpha/gamma and return the best fitted model.
 
-        Parameters
-        ----------
-        X : ndarray (n_samples, n_features)
-        dm_lo : ndarray (n_samples, n_orb, n_orb)
-        param_grid : dict | None
-            Passed to GridSearchCV.  Default: alpha in logspace(-6, 0),
-            gamma in logspace(-3, 1).
-        cv : int
-            Number of cross-validation folds.
-
-        Returns
-        -------
-        Best-fitted DensityMatrixKRR.
-        """
         if param_grid is None:
             param_grid = {
-                "alpha": np.logspace(-6, 0, 7),
-                "gamma": np.logspace(-3, 1, 5),
+                "alpha": np.logspace(-8, -2, 7),
+                "gamma": np.logspace(-8, 1, 10),
             }
 
-        n_samples, n_orb, _ = dm_lo.shape
-        y = dm_lo.reshape(n_samples, -1)
+        X = np.asarray([x.ravel() for x in X]) if not isinstance(X, np.ndarray) else X
+        if X.ndim > 2:
+            X = X.reshape(len(X), -1)
+
+        dm = np.asarray(dm)
+        n_samples, n_orb, _ = dm.shape
+        y = dm.reshape(n_samples, -1)
 
         if scale_features:
             scaler = StandardScaler()
             X_fit = scaler.fit_transform(X)
         else:
-            X_fit = X
             scaler = None
+            X_fit = X
 
-        gs = GridSearchCV(KernelRidge(kernel="rbf"), param_grid, cv=cv, scoring="neg_mean_squared_error")
+        gs = GridSearchCV(
+            KernelRidge(kernel="rbf"),
+            param_grid,
+            cv=cv,
+            scoring="neg_mean_squared_error",
+            n_jobs=-1,
+        )
         gs.fit(X_fit, y)
 
         best = gs.best_params_
@@ -178,6 +219,7 @@ class DensityMatrixKRR:
             alpha=best["alpha"],
             gamma=best["gamma"],
             scale_features=scale_features,
+            refqmmol=refqmmol,
         )
         model.scaler = scaler
         model.krr = gs.best_estimator_

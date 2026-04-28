@@ -215,21 +215,10 @@ def make_dataset(
     positions,
     atomic_numbers: list[int] | None = None,
     targets=None,
+    overlaps=None,
+    nelec=None,
 ) -> list[Data]:
-    """Build a list of PyG Data objects from positions and optional targets.
 
-    Parameters
-    ----------
-    positions     : list of (n_atoms, 3) np.ndarray  OR  list of ASE Atoms
-    atomic_numbers: list[int] of atomic numbers, required when *positions*
-                    contains np.ndarray (ignored for ASE Atoms)
-    targets       : np.ndarray (N, nao*nao) or (N, nao, nao), or list of
-                    flat (nao*nao,) arrays; omit for inference
-
-    Returns
-    -------
-    list of Data (each has .z, .pos, and optionally .y)
-    """
     try:
         from ase import Atoms as _AseAtoms
         _ase_ok = True
@@ -239,21 +228,64 @@ def make_dataset(
     if targets is not None:
         targets = np.asarray(targets).reshape(len(positions), -1)
 
+    if overlaps is not None:
+        overlaps = np.asarray(overlaps)
+
     dataset = []
+
     for i, item in enumerate(positions):
         if _ase_ok and isinstance(item, _AseAtoms):
-            z   = torch.tensor(item.numbers,   dtype=torch.long)
+            z = torch.tensor(item.numbers, dtype=torch.long)
             pos = torch.tensor(item.positions, dtype=torch.float32)
         else:
             if atomic_numbers is None:
                 raise ValueError("atomic_numbers required when positions are np.ndarray")
-            z   = torch.tensor(atomic_numbers,      dtype=torch.long)
-            pos = torch.tensor(np.asarray(item),    dtype=torch.float32)
+            z = torch.tensor(atomic_numbers, dtype=torch.long)
+            pos = torch.tensor(np.asarray(item), dtype=torch.float32)
+
         d = Data(z=z, pos=pos)
+
         if targets is not None:
             d.y = torch.tensor(targets[i], dtype=torch.float32)
+
+        if overlaps is not None:
+            d.S = torch.tensor(overlaps[i], dtype=torch.float32)
+
+        if nelec is not None:
+            if np.ndim(nelec) == 0:
+                d.nelec = torch.tensor(float(nelec), dtype=torch.float32)
+            else:
+                d.nelec = torch.tensor(float(nelec[i]), dtype=torch.float32)
+
         dataset.append(d)
+
     return dataset
+
+def dm_loss(pred, target, batch, lambda_N: float = 0.0):
+    B = batch.num_graphs
+    nao = int(round(pred.shape[1] ** 0.5))
+
+    P = pred.reshape(B, nao, nao)
+    T = target.reshape(B, nao, nao)
+
+    P = 0.5 * (P + P.transpose(1, 2))
+    T = 0.5 * (T + T.transpose(1, 2))
+
+    mse_gamma = nn.functional.mse_loss(P, T)
+
+    if lambda_N == 0.0:
+        return mse_gamma
+
+    if not hasattr(batch, "S") or not hasattr(batch, "nelec"):
+        raise ValueError("lambda_N > 0 requires each Data object to have .S and .nelec")
+
+    S = batch.S.reshape(B, nao, nao).to(P.device)
+    nelec = batch.nelec.reshape(B).to(P.device)
+
+    n_pred = torch.einsum("bij,bji->b", P, S)
+    loss_N = torch.mean((n_pred - nelec) ** 2)
+
+    return mse_gamma + lambda_N * loss_N
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +301,7 @@ def train_dm(
     batch_size: int = 32,
     val_frac: float = 0.1,
     patience: int = 40,
+    lambda_N: float = 0.0,
     verbose: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Train *model* with Adam + ReduceLROnPlateau and early stopping.
@@ -310,7 +343,8 @@ def train_dm(
         for batch in tr_loader:
             opt.zero_grad()
             pred = model(batch)
-            loss = nn.functional.mse_loss(pred, batch.y.reshape(batch.num_graphs, -1))
+            #loss = nn.functional.mse_loss(pred, batch.y.reshape(batch.num_graphs, -1))
+            loss = dm_loss(pred, batch.y.reshape(batch.num_graphs, -1), batch, lambda_N)
             loss.backward()
             opt.step()
             tot += loss.item() * batch.num_graphs
@@ -321,8 +355,9 @@ def train_dm(
         with torch.no_grad():
             for batch in va_loader:
                 pred  = model(batch)
-                v_tot += (nn.functional.mse_loss(pred, batch.y.reshape(batch.num_graphs, -1)).item()
-                          * batch.num_graphs)
+                #v_tot += (nn.functional.mse_loss(pred, batch.y.reshape(batch.num_graphs, -1)).item()
+                #          * batch.num_graphs)
+                v_tot += dm_loss(pred, batch.y.reshape(batch.num_graphs, -1), batch, lambda_N).item() * batch.num_graphs
         val_mse = v_tot / len(va_data)
 
         sched.step(val_mse)
