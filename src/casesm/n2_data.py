@@ -81,6 +81,61 @@ def load_n2_data(
     )
 
 
+def load_lif_data( data_root: str | Path | None = None, basis: str = "cc-pvdz", 
+                  state: int = 0, r_min: float = 0.9, r_max: float = 8.0):
+    
+    '''
+    Load the LiF data (geometry + LO 1-RDM + energy) from disk, and align them by bond distance.
+    '''
+    print(f"Loading LiF data from {data_root} with basis {basis}...")
+    data_root = Path(data_root) if data_root is not None else _DEFAULT_DATA_ROOT
+
+    geofile = data_root / f"LiFgeometry.npy"
+    dmfile = data_root / f"LiFDM1.{basis}.npy"
+    Efile = data_root / f"LiFE.{basis}.npy"
+
+    geom_raw = np.load(geofile, allow_pickle=True).item()
+    dm_raw = np.load(dmfile, allow_pickle=True).item()["DM1_LO"]
+    E_raw  = np.load(Efile, allow_pickle=True).item()
+
+    statelist = dm_raw[round(r_min, 3)].keys()
+    assert state in statelist, f"Requested state {state} not found. Available states: {statelist}"
+
+    # Adjust the r_min/r_max if they are outside the data range, and warn the user
+    distance_cov = list(geom_raw.keys())
+    if r_min < min(distance_cov) or r_max > max(distance_cov):
+        r_min = max(r_min, min(distance_cov))
+        r_max = min(r_max, max(distance_cov))
+        print(f"Warning: requested r_min/r_max adjusted to data range: {r_min} – {r_max} Å")
+
+    else:
+        print(f"Requested r_min/r_max: {r_min} – {r_max} Å within data range: {min(distance_cov)} – {max(distance_cov)} Å")
+
+    # Find common bond distances across all datasets and filter by r_min/r_max
+    common = sorted(set(geom_raw) & set(dm_raw) & set(E_raw))
+    common = [b for b in common if r_min <= float(b) <= r_max]
+
+    bonds, positions, dms, energies = [], [], [], []
+    
+    for b in common:
+        bonds.append(float(b))
+        pos = np.array([list(xyz) for _, xyz in geom_raw[b]], dtype=float)
+        positions.append(pos)
+        dms.append(np.asarray(dm_raw[b][state], dtype=np.float64)) # Note there are three types of DM1_LO: 'avg', 'singlet-1', 'singlet-2'. We will use the average for now, but can experiment with the others later.
+        
+        if state == 'avg':
+            energies.append((E_raw[b])) # This corresponds to singlet 1 and singlet-2 states
+        else:
+            energies.append(float(E_raw[b][int(state)])) # This corresponds to the individual singlet states
+
+    bonds = np.array(bonds)
+    positions = np.array(positions)
+    dms = np.array(dms)
+    energies = np.array(energies)
+
+    print("Loaded {} samples with bond distances from {:.3f} to {:.3f} Å".format(len(bonds), bonds.min(), bonds.max()))
+    return bonds, positions, dms, energies
+
 # ---------------------------------------------------------------------------
 # Feature engineering
 # ---------------------------------------------------------------------------
@@ -106,6 +161,27 @@ def coulomb_features(bonds: np.ndarray, Z: int = 7) -> np.ndarray:
         np.full(len(bonds), diag),
     ])
 
+
+def coulomb_features(bonds: np.ndarray, Z: int = 7) -> np.ndarray:
+    """Sorted Coulomb matrix upper-triangle for a homonuclear diatomic.
+
+    For N2: diagonal = 0.5 * Z^2.4, off-diagonal = Z^2 / r.
+    Returns shape (N, 3): [diag, off-diag, diag]
+
+    Parameters
+    ----------
+    bonds : ndarray (N,)
+        Bond distances in Angstrom.
+    Z : int
+        Atomic number (default 7 for nitrogen).
+    """
+    diag = 0.5 * Z**2.4
+    off = Z * Z / bonds
+    return np.column_stack([
+        np.full(len(bonds), diag),
+        off,
+        np.full(len(bonds), diag),
+    ])
 
 def distance_features(bonds: np.ndarray) -> np.ndarray:
     """Simple polynomial features [r, 1/r, r^2] — (N, 3)."""
