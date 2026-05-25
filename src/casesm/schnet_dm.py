@@ -156,6 +156,10 @@ class ElectronicPairSchNet(nn.Module):
 
         return out.reshape(n_graphs, -1)
 
+'''
+This model uses the radial distance message passing and global pooling head. There is
+no angular handling hence it's not a equivariant model.
+'''
 class LightSchNet(nn.Module):
     """SchNet encoder + linear head for predicting nao×nao density matrices.
 
@@ -286,6 +290,57 @@ def dm_loss(pred, target, batch, lambda_N: float = 0.0):
     loss_N = torch.mean((n_pred - nelec) ** 2)
 
     return mse_gamma + lambda_N * loss_N
+
+
+
+def make_dataset_with_h1e(
+    positions,
+    atomic_numbers: list[int] | None = None,
+    h1e_lo=None,
+    targets=None,
+) -> list[Data]:
+    """Build a list of PyG Data objects from positions and optional targets.
+
+    Parameters
+    ----------
+    positions     : list of (n_atoms, 3) np.ndarray  OR  list of ASE Atoms
+    atomic_numbers: list[int] of atomic numbers, required when *positions*
+                    contains np.ndarray (ignored for ASE Atoms)
+    h1e_lo        : list of (N, nao, nao) or (N, nao*nao,) arrays; optional h1e features
+    targets       : np.ndarray (N, nao*nao) or (N, nao, nao), or list of
+                    flat (nao*nao,) arrays; omit for inference
+
+    Returns
+    -------
+    list of Data (each has .z, .pos, and optionally .y)
+    """
+    try:
+        from ase import Atoms as _AseAtoms
+        _ase_ok = True
+    except ImportError:
+        _ase_ok = False
+
+    if targets is not None:
+        targets = np.asarray(targets).reshape(len(positions), -1)
+
+    dataset = []
+    for i, item in enumerate(positions):
+        if _ase_ok and isinstance(item, _AseAtoms):
+            z   = torch.tensor(item.numbers,   dtype=torch.long)
+            pos = torch.tensor(item.positions, dtype=torch.float64)
+        else:
+            if atomic_numbers is None:
+                raise ValueError("atomic_numbers required when positions are np.ndarray")
+            z   = torch.tensor(atomic_numbers,      dtype=torch.long)
+            pos = torch.tensor(np.asarray(item),    dtype=torch.float64)
+        d = Data(z=z, pos=pos)
+        if h1e_lo is not None:
+            d.h1e = torch.tensor(h1e_lo[i], dtype=torch.float64)
+        if targets is not None:
+            d.y = torch.tensor(targets[i], dtype=torch.float64)
+        dataset.append(d)
+    return dataset
+
 
 
 # ---------------------------------------------------------------------------
@@ -428,3 +483,357 @@ def rotate_positions(
 ) -> list[np.ndarray]:
     """Apply rotation matrix *rot* to each (n_atoms, 3) position array."""
     return [np.asarray(p) @ rot.T for p in positions]
+
+
+
+
+import torch
+import torch.nn as nn
+from torch_geometric.nn import MessagePassing, global_mean_pool
+from torch_geometric.nn.models import SchNet
+
+
+class H1SchNetInteraction(MessagePassing):
+    """
+    SchNet-like interaction block that uses both radial distance features
+    and h1e-derived edge features.
+
+    Message from j -> i:
+
+        m_ij = W(edge_ij) * Linear(h_j)
+
+    where edge_ij contains:
+        [Gaussian distance expansion, h1e edge embedding]
+    """
+
+    def __init__(self, hidden, n_filters, edge_dim):
+        super().__init__(aggr="add")
+        self.lin_in = nn.Linear(hidden, n_filters)
+
+        self.filter_net = nn.Sequential(
+            nn.Linear(edge_dim, n_filters),
+            nn.SiLU(),
+            nn.Linear(n_filters, n_filters),
+        )
+
+        self.lin_out = nn.Sequential(
+            nn.Linear(n_filters, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+        )
+
+    def forward(self, h, edge_index, edge_attr):
+        h_proj = self.lin_in(h)
+        edge_filter = self.filter_net(edge_attr)
+        out = self.propagate(edge_index, x=h_proj, edge_filter=edge_filter)
+        out = self.lin_out(out)
+        return out
+
+    def message(self, x_j, edge_filter):
+        return x_j * edge_filter
+
+
+class LightSchNetH1(nn.Module):
+    """
+    SchNet-style model for predicting nao x nao density matrices,
+    using h1e = int1e_nuc as extra node and edge information.
+
+    Assumptions
+    -----------
+    1. data.z     : atomic numbers, shape (total_atoms,)
+    2. data.pos   : atomic positions, shape (total_atoms, 3)
+    3. data.batch : graph index for each atom, shape (total_atoms,)
+    4. data.h1e   : one-electron matrix, shape either:
+                    (B, nao, nao) or (B, nao*nao)
+
+    5. ao_atom maps each AO/LO index to the local atom index.
+
+       Example:
+       If atom 0 has 5 orbitals, atom 1 has 4 orbitals, atom 2 has 5 orbitals:
+
+           ao_atom = [0,0,0,0,0, 1,1,1,1, 2,2,2,2,2]
+
+    The model builds:
+        node h1e features from h1e[A,A] blocks
+        edge h1e features from h1e[A,B] blocks
+    """
+
+    def __init__(
+        self,
+        nao: int,
+        ao_atom,
+        hidden: int = 32,
+        n_filters: int = 32,
+        n_interactions: int = 2,
+        n_gaussians: int = 25,
+        cutoff: float = 6.0,
+        h1_node_feat_dim: int = 3,
+        h1_edge_feat_dim: int = 4,
+        h1_edge_emb_dim: int = 16,
+        symmetrize_output: bool = True,
+    ):
+        super().__init__()
+
+        self.nao = nao
+        self.cutoff = cutoff
+        self.n_gaussians = n_gaussians
+        self.symmetrize_output = symmetrize_output
+
+        ao_atom = torch.as_tensor(ao_atom, dtype=torch.long)
+        self.register_buffer("ao_atom", ao_atom)
+
+        self.n_local_atoms = int(ao_atom.max().item()) + 1
+
+        # We use SchNet utilities for:
+        #   1. atomic embedding
+        #   2. radius graph construction
+        #   3. Gaussian distance expansion
+        #
+        # But we replace the original SchNet interactions with our h1e-aware ones.
+        self.schnet = SchNet(
+            hidden_channels=hidden,
+            num_filters=n_filters,
+            num_interactions=n_interactions,
+            num_gaussians=n_gaussians,
+            cutoff=cutoff,
+        )
+
+        # Embed atom-node features derived from h1e diagonal AO blocks.
+        self.h1_node_mlp = nn.Sequential(
+            nn.Linear(h1_node_feat_dim, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+        )
+
+        # Embed atom-edge features derived from h1e AO-pair blocks.
+        self.h1_edge_mlp = nn.Sequential(
+            nn.Linear(h1_edge_feat_dim, h1_edge_emb_dim),
+            nn.SiLU(),
+            nn.Linear(h1_edge_emb_dim, h1_edge_emb_dim),
+        )
+
+        # Edge input to message passing is:
+        # Gaussian distance expansion + h1e edge embedding
+        edge_dim = n_gaussians + h1_edge_emb_dim
+
+        self.interactions = nn.ModuleList(
+            [
+                H1SchNetInteraction(
+                    hidden=hidden,
+                    n_filters=n_filters,
+                    edge_dim=edge_dim,
+                )
+                for _ in range(n_interactions)
+            ]
+        )
+
+        # Optional global h1e embedding for the final prediction head.
+        self.h1_global_mlp = nn.Sequential(
+            nn.Linear(4, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+        )
+
+        # Final head predicts flattened density matrix.
+        self.head = nn.Sequential(
+            nn.Linear(2 * hidden, 64),
+            nn.SiLU(),
+            nn.Linear(64, nao * nao),
+        )
+
+    def _prepare_h1e(self, h1e):
+        """
+        Accept h1e as either (B, nao, nao) or (B, nao*nao).
+        Return shape (B, nao, nao).
+        """
+        print(h1e.shape)
+        if h1e.dim() == 2:
+            h1e = h1e.view(-1, self.nao, self.nao)
+        elif h1e.dim() == 3:
+            pass
+        else:
+            raise ValueError(
+                f"Expected h1e shape (B, nao*nao) or (B, nao, nao), got {h1e.shape}"
+            )
+
+        return h1e
+
+    def _h1e_node_features(self, h1e):
+        """
+        Build atom-level node features from h1e AO blocks.
+
+        For atom A, use the diagonal block h1e[A,A] and row block h1e[A,:].
+
+        Returns
+        -------
+        node_feat : shape (B, n_local_atoms, 3)
+
+        Features:
+        1. mean of h1e[A,A]
+        2. mean absolute value of h1e[A,A]
+        3. mean absolute value of h1e[A,:]
+        """
+        B = h1e.shape[0]
+        device = h1e.device
+        dtype = h1e.dtype
+
+        node_feats = torch.zeros(
+            B, self.n_local_atoms, 3, device=device, dtype=dtype
+        )
+
+        for A in range(self.n_local_atoms):
+            idx_A = self.ao_atom == A
+
+            block_AA = h1e[:, idx_A][:, :, idx_A]   # (B, nAO_A, nAO_A)
+            row_A = h1e[:, idx_A, :]                # (B, nAO_A, nao)
+
+            node_feats[:, A, 0] = block_AA.mean(dim=[1, 2])
+            node_feats[:, A, 1] = block_AA.abs().mean(dim=[1, 2])
+            node_feats[:, A, 2] = row_A.abs().mean(dim=[1, 2])
+
+        return node_feats
+
+    def _h1e_pair_features(self, h1e):
+        """
+        Build atom-pair edge features from h1e AO blocks.
+
+        For atom pair A,B, use block h1e[A,B].
+
+        Returns
+        -------
+        pair_feat : shape (B, n_local_atoms, n_local_atoms, 4)
+
+        Features:
+        1. mean of h1e[A,B]
+        2. mean absolute value of h1e[A,B]
+        3. RMS value of h1e[A,B]
+        4. max absolute value of h1e[A,B]
+        """
+        B = h1e.shape[0]
+        device = h1e.device
+        dtype = h1e.dtype
+
+        pair_feats = torch.zeros(
+            B,
+            self.n_local_atoms,
+            self.n_local_atoms,
+            4,
+            device=device,
+            dtype=dtype,
+        )
+
+        eps = 1.0e-12
+
+        for A in range(self.n_local_atoms):
+            idx_A = self.ao_atom == A
+
+            for B_atom in range(self.n_local_atoms):
+                idx_B = self.ao_atom == B_atom
+
+                block_AB = h1e[:, idx_A][:, :, idx_B]  # (B, nAO_A, nAO_B)
+
+                pair_feats[:, A, B_atom, 0] = block_AB.mean(dim=[1, 2])
+                pair_feats[:, A, B_atom, 1] = block_AB.abs().mean(dim=[1, 2])
+                pair_feats[:, A, B_atom, 2] = torch.sqrt(
+                    (block_AB ** 2).mean(dim=[1, 2]) + eps
+                )
+                pair_feats[:, A, B_atom, 3] = block_AB.abs().amax(dim=[1, 2])
+
+        return pair_feats
+
+    def _h1e_global_features(self, h1e):
+        """
+        Build simple global h1e features for the final head.
+
+        Returns shape (B, 4).
+        """
+        diag = torch.diagonal(h1e, dim1=1, dim2=2)
+
+        feats = torch.stack(
+            [
+                h1e.mean(dim=[1, 2]),
+                h1e.abs().mean(dim=[1, 2]),
+                torch.sqrt((h1e ** 2).mean(dim=[1, 2]) + 1.0e-12),
+                diag.mean(dim=1),
+            ],
+            dim=-1,
+        )
+
+        return feats
+
+    def forward(self, data):
+        z, pos, batch = data.z, data.pos, data.batch
+
+        h1e = self._prepare_h1e(data.h1e)
+
+        # ------------------------------------------------------------
+        # 1. Initial atom embedding from atomic numbers
+        # ------------------------------------------------------------
+        h = self.schnet.embedding(z)  # (total_atoms, hidden)
+
+        # ------------------------------------------------------------
+        # 2. Add h1e-derived node embedding
+        # ------------------------------------------------------------
+        h1_node_feat = self._h1e_node_features(h1e)  # (B, n_local_atoms, 3)
+
+        total_atoms = z.shape[0]
+        local_atom_index = torch.arange(
+            total_atoms, device=z.device
+        ) % self.n_local_atoms
+
+        h1_node_feat_global = h1_node_feat[batch, local_atom_index]
+        h = h + self.h1_node_mlp(h1_node_feat_global)
+
+        # ------------------------------------------------------------
+        # 3. Build SchNet distance graph
+        # ------------------------------------------------------------
+        edge_index, edge_weight = self.schnet.interaction_graph(pos, batch)
+
+        radial_edge_attr = self.schnet.distance_expansion(edge_weight)
+        # shape: (num_edges, n_gaussians)
+
+        # ------------------------------------------------------------
+        # 4. Add h1e-derived edge embedding
+        # ------------------------------------------------------------
+        h1_pair_feat = self._h1e_pair_features(h1e)
+        # shape: (B, n_local_atoms, n_local_atoms, 4)
+
+        src, dst = edge_index
+
+        src_local = local_atom_index[src]
+        dst_local = local_atom_index[dst]
+        edge_batch = batch[src]
+
+        h1_edge_feat = h1_pair_feat[edge_batch, src_local, dst_local]
+        h1_edge_emb = self.h1_edge_mlp(h1_edge_feat)
+
+        edge_attr = torch.cat([radial_edge_attr, h1_edge_emb], dim=-1)
+
+        # ------------------------------------------------------------
+        # 5. SchNet-style message passing with geometry + h1e edge info
+        # ------------------------------------------------------------
+        for interaction in self.interactions:
+            h = h + interaction(h, edge_index, edge_attr)
+
+        # ------------------------------------------------------------
+        # 6. Pool atom embeddings to molecular embedding
+        # ------------------------------------------------------------
+        h_mol = global_mean_pool(h, batch)
+
+        # ------------------------------------------------------------
+        # 7. Add global h1e embedding to final head
+        # ------------------------------------------------------------
+        h1_global_feat = self._h1e_global_features(h1e)
+        h1_global_emb = self.h1_global_mlp(h1_global_feat)
+
+        h_final = torch.cat([h_mol, h1_global_emb], dim=-1)
+
+        out = self.head(h_final)  # (B, nao*nao)
+
+        # Optional: enforce symmetric density matrix.
+        if self.symmetrize_output:
+            out_mat = out.view(-1, self.nao, self.nao)
+            out_mat = 0.5 * (out_mat + out_mat.transpose(1, 2))
+            out = out_mat.reshape(-1, self.nao * self.nao)
+
+        return out

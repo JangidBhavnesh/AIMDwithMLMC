@@ -51,11 +51,12 @@ def get_dm_lo(mcscanner, lo_method="meta-lowdin", states=1):
 
     dm_ao = {i: construct_dm(mcscanner, fcisolver=mcscanner.fcisolver) for i in range(states)}
     dm_lo = {}
-    ao2lo = None
     for state in range(states):
         loc = Localization(mcscanner._scf, dm_ao[state], lo_method=lo_method)
-        ao2lo, dm_lo_state = loc(mcscanner._scf, dm_ao[state])
+        _, dm_lo_state = loc(mcscanner._scf, dm_ao[state])
         dm_lo[state] = dm_lo_state
+    
+    ao2lo = loc(mcscanner._scf, dm_ao[0])[0]
     dm_lo["avg"] = sum(dm_lo[i] for i in range(states)) / states
     return ao2lo, dm_lo, dm_ao
 
