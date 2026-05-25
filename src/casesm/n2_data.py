@@ -58,7 +58,10 @@ def load_n2_data(
         data_root / "DatainLO" / f"N2DM1.{basis}.npy", allow_pickle=True
     ).item()["DM1_LO"]
     E_raw = np.load(data_root / f"N2E.{basis}.npy", allow_pickle=True)[0]
-
+    # dm_keys = np.load(
+    #     data_root / "DatainLO" / f"N2DM1.{basis}.npy", allow_pickle=True
+    # ).item().keys()
+    # print("Available DM keys:", dm_keys)
     common = sorted(set(geom_raw) & set(dm_raw) & set(E_raw))
     common = [b for b in common if r_min <= float(b) <= r_max]
 
