@@ -23,4 +23,4 @@ __pycache__/
 initialtests
 nn_tests
 datastorage
-../../src/casesm/data/
+src/casesm/data/
