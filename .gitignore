@@ -19,4 +19,7 @@ __pycache__/
 **/*.lock
 
 # folder
-data/
+# data/
+initialtests
+nn_tests
+datastorage
