@@ -53,7 +53,6 @@ def get_mo_coeff(mol, dm_lo, ao2lo):
     ovlp = mol.intor_symmetric('int1e_ovlp')
     noons, natorbs = orthonormalize_dmlo(dm_lo, ovlp, ao2lo)
     # Sanity 
-    print(noons.sum(), mol.nelectron)
     assert np.allclose(noons.sum(), mol.nelectron, atol=1e-6), "Number of electrons do not match!"
     return natorbs
 
@@ -78,7 +77,7 @@ mc.kernel(mo_coeff)[0]
 
 mc_scanner = mc.as_scanner()
 
-reacoord = np.arange(0.9, 8.01, 3)
+reacoord = np.arange(0.9, 8.01, 0.005)
 
 CASSCFEnergy = {}
 CASCIEnergyFromFock = {}
@@ -102,7 +101,7 @@ for b in reacoord:
     FockData[round(b, 3)] = fock
 
     ao2lo, dm_lo, _ = get_dm_lo(mc_scanner,)
-    print(dm_lo.shape)
+
     mo_coeff = get_mo_coeff(mol, dm_lo, ao2lo)
     e_state = runCASCI(mc_scanner._scf, mo_coeff)
     CASCIEnergyFromRDM[round(b, 3)] = e_state
