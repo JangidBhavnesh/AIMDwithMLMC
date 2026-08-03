@@ -378,6 +378,35 @@ def _vext_from_positions(
     return mol.intor_symmetric('int1e_nuc')
 
 
+def _kE_from_positions(
+    symbols: list[str], pos_ang: np.ndarray, basis: str
+) -> np.ndarray:
+    """Compute int1e_kin at given (aligned) positions. No SCF required."""
+    from pyscf import gto
+    mol = gto.Mole()
+    mol.atom    = list(zip(symbols, pos_ang.tolist()))
+    mol.basis   = basis
+    mol.unit    = 'Angstrom'
+    mol.verbose = 0
+    mol.build()
+    return mol.intor_symmetric('int1e_kin')
+
+
+
+def _ovlp_from_positions(
+    symbols: list[str], pos_ang: np.ndarray, basis: str
+) -> np.ndarray:
+    """Compute int1e_kin at given (aligned) positions. No SCF required."""
+    from pyscf import gto
+    mol = gto.Mole()
+    mol.atom    = list(zip(symbols, pos_ang.tolist()))
+    mol.basis   = basis
+    mol.unit    = 'Angstrom'
+    mol.verbose = 0
+    mol.build()
+    return mol.intor_symmetric('int1e_ovlp')
+
+
 # ---------------------------------------------------------------------------
 # Main feature builder — the refqmmol.duplicate → vext pattern
 # ---------------------------------------------------------------------------
